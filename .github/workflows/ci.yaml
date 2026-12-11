@@ -402,6 +402,32 @@ jobs:
           fi
           docker build $TAGS .
 
+      - name: Validate application image startup
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image-tag }}
+        run: |
+          set -euo pipefail
+          image="$DOCKERHUB_IMAGE:$IMAGE_TAG"
+          docker image inspect --format 'Entrypoint={{json .Config.Entrypoint}} Cmd={{json .Config.Cmd}}' "$image"
+          docker rm -f ci-app-smoke >/dev/null 2>&1 || true
+          trap 'docker rm -f ci-app-smoke >/dev/null 2>&1 || true' EXIT
+          if ! docker run -d --name ci-app-smoke "$image"; then
+            echo "::error::Application image cannot start. Check the final Dockerfile stage and ENTRYPOINT/CMD (including the nginx executable path)."
+            docker inspect --format '{{json .State}}' ci-app-smoke || true
+            docker logs ci-app-smoke || true
+            exit 1
+          fi
+          for i in $(seq 1 15); do
+            if [ "$(docker inspect -f '{{.State.Running}}' ci-app-smoke)" != true ]; then
+              docker logs ci-app-smoke || true
+              echo "::error::Application exited during startup"
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Running}}' ci-app-smoke)" = true
+          docker logs ci-app-smoke
+
       - name: Generate SBOM (SPDX format via Syft)
         uses: anchore/sbom-action@v0
         with:
@@ -534,11 +560,27 @@ jobs:
 
       - name: Exercise application container
         run: |
-          docker run -d --name falco-app "$DOCKERHUB_IMAGE:$IMAGE_TAG"
-          sleep 30
-          docker logs falco-app
+          set -euo pipefail
+          docker rm -f falco-app >/dev/null 2>&1 || true
+          if ! docker run -d --name falco-app "$DOCKERHUB_IMAGE:$IMAGE_TAG"; then
+            docker inspect --format '{{json .State}}' falco-app || true
+            docker logs falco-app || true
+            echo "::error::Application startup failed; fix the image ENTRYPOINT/CMD or missing executable."
+            exit 1
+          fi
+          for i in $(seq 1 15); do
+            for container in falco-app falco-ci; do
+              if [ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]; then
+                docker logs "$container" || true
+                echo "::error::$container stopped during runtime monitoring"
+                exit 1
+              fi
+            done
+            sleep 2
+          done
           test "$(docker inspect -f '{{.State.Running}}' falco-app)" = true
           test "$(docker inspect -f '{{.State.Running}}' falco-ci)" = true
+          docker logs falco-app
 
       - name: Collect Falco runtime report
         if: always()
