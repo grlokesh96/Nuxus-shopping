@@ -465,12 +465,12 @@ jobs:
   # ---------- Stage 3b: Falco Runtime Security ----------
   falco-scan:
     name: "Stage 3b: Falco Runtime Security"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: docker-build-scan
     timeout-minutes: 10
     env:
       IMAGE_TAG: ${{ needs.docker-build-scan.outputs.image-tag }}
-      FALCO_IMAGE: falcosecurity/falco:0.40.0
+      FALCO_IMAGE: falcosecurity/falco:0.45.2
     steps:
       - name: Download image artifact
         uses: actions/download-artifact@v4
@@ -480,19 +480,31 @@ jobs:
       - name: Load Docker image
         run: docker load -i image.tar
 
+      - name: Preflight kernel and tracing support
+        run: |
+          set -euo pipefail
+          uname -a
+          test -r /sys/kernel/btf/vmlinux || { echo "::error::Kernel BTF unavailable"; exit 1; }
+          if ! mountpoint -q /sys/kernel/tracing; then
+            sudo mount -t tracefs tracefs /sys/kernel/tracing
+          fi
+          sudo test -r /sys/kernel/tracing/available_events
+          docker pull "$FALCO_IMAGE"
+
       - name: Start Falco with modern eBPF
         run: |
+          set -euo pipefail
           docker rm -f falco-ci 2>/dev/null || true
           docker run -d \
             --name falco-ci \
             --privileged \
-            --entrypoint /usr/bin/falco \
+            -v /sys/kernel/tracing:/sys/kernel/tracing:ro \
+            -v /sys/kernel/btf:/sys/kernel/btf:ro \
             -v /proc:/host/proc:ro \
-            -v /sys:/host/sys:ro \
             -v /etc:/host/etc:ro \
-            -v /var/run/docker.sock:/host/var/run/docker.sock:ro \
+            -v /var/run/docker.sock:/host/var/run/docker.sock \
             -p 127.0.0.1:8765:8765 \
-            "$FALCO_IMAGE" \
+            "$FALCO_IMAGE" falco \
             -o engine.kind=modern_ebpf \
             -o json_output=true \
             -o stdout_output.enabled=true \
@@ -500,21 +512,24 @@ jobs:
             -o webserver.enabled=true \
             -o webserver.listen_port=8765
 
-          echo "Waiting for Falco to become ready..."
-          for i in $(seq 1 30); do
-            if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" != "true" ]; then
-              echo "::error::Falco container stopped unexpectedly"
+          for i in $(seq 1 45); do
+            if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" != true ]; then
+              echo "::error::Falco driver initialization failed"
               docker logs falco-ci
+              sudo dmesg | tail -n 80 || true
               exit 1
             fi
-            if curl -fsS http://127.0.0.1:8765/healthz > /dev/null 2>&1; then
-              echo "Falco runtime monitoring is ready"
-              exit 0
+            if curl -fsS --max-time 2 http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
+              sleep 5
+              if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" = true ] && curl -fsS --max-time 2 http://127.0.0.1:8765/healthz >/dev/null; then
+                echo "Falco runtime monitoring is ready"
+                exit 0
+              fi
             fi
             sleep 2
           done
-          echo "::error::Falco startup timed out"
           docker logs falco-ci
+          echo "::error::Falco startup timed out"
           exit 1
 
       - name: Exercise application container
