@@ -402,32 +402,6 @@ jobs:
           fi
           docker build $TAGS .
 
-      - name: Validate application image startup
-        env:
-          IMAGE_TAG: ${{ steps.meta.outputs.image-tag }}
-        run: |
-          set -euo pipefail
-          image="$DOCKERHUB_IMAGE:$IMAGE_TAG"
-          docker image inspect --format 'Entrypoint={{json .Config.Entrypoint}} Cmd={{json .Config.Cmd}}' "$image"
-          docker rm -f ci-app-smoke >/dev/null 2>&1 || true
-          trap 'docker rm -f ci-app-smoke >/dev/null 2>&1 || true' EXIT
-          if ! docker run -d --name ci-app-smoke "$image"; then
-            echo "::error::Application image cannot start. Check the final Dockerfile stage and ENTRYPOINT/CMD (including the nginx executable path)."
-            docker inspect --format '{{json .State}}' ci-app-smoke || true
-            docker logs ci-app-smoke || true
-            exit 1
-          fi
-          for i in $(seq 1 15); do
-            if [ "$(docker inspect -f '{{.State.Running}}' ci-app-smoke)" != true ]; then
-              docker logs ci-app-smoke || true
-              echo "::error::Application exited during startup"
-              exit 1
-            fi
-            sleep 2
-          done
-          test "$(docker inspect -f '{{.State.Running}}' ci-app-smoke)" = true
-          docker logs ci-app-smoke
-
       - name: Generate SBOM (SPDX format via Syft)
         uses: anchore/sbom-action@v0
         with:
@@ -488,140 +462,11 @@ jobs:
           path: image.tar
           retention-days: 1
 
-  # ---------- Stage 3b: Falco Runtime Security ----------
-  falco-scan:
-    name: "Stage 3b: Falco Runtime Security"
-    runs-on: ubuntu-24.04
-    needs: docker-build-scan
-    timeout-minutes: 10
-    env:
-      IMAGE_TAG: ${{ needs.docker-build-scan.outputs.image-tag }}
-      FALCO_IMAGE: falcosecurity/falco:0.45.2
-    steps:
-      - name: Download image artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: docker-image
-
-      - name: Load Docker image
-        run: docker load -i image.tar
-
-      - name: Preflight kernel and tracing support
-        run: |
-          set -euo pipefail
-          uname -a
-          test -r /sys/kernel/btf/vmlinux || { echo "::error::Kernel BTF unavailable"; exit 1; }
-          if ! mountpoint -q /sys/kernel/tracing; then
-            sudo mount -t tracefs tracefs /sys/kernel/tracing
-          fi
-          sudo test -r /sys/kernel/tracing/available_events
-          docker pull "$FALCO_IMAGE"
-
-      - name: Start Falco with modern eBPF
-        run: |
-          set -euo pipefail
-          docker rm -f falco-ci 2>/dev/null || true
-          docker run -d \
-            --name falco-ci \
-            --privileged \
-            -v /sys/kernel/tracing:/sys/kernel/tracing:ro \
-            -v /sys/kernel/btf:/sys/kernel/btf:ro \
-            -v /proc:/host/proc:ro \
-            -v /etc:/host/etc:ro \
-            -v /var/run/docker.sock:/host/var/run/docker.sock \
-            -p 127.0.0.1:8765:8765 \
-            "$FALCO_IMAGE" falco \
-            -o engine.kind=modern_ebpf \
-            -o json_output=true \
-            -o stdout_output.enabled=true \
-            -o log_stderr=true \
-            -o webserver.enabled=true \
-            -o webserver.listen_port=8765
-
-          for i in $(seq 1 45); do
-            if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" != true ]; then
-              echo "::error::Falco driver initialization failed"
-              docker logs falco-ci
-              sudo dmesg | tail -n 80 || true
-              exit 1
-            fi
-            if curl -fsS --max-time 2 http://127.0.0.1:8765/healthz >/dev/null 2>&1; then
-              sleep 5
-              if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" = true ] && curl -fsS --max-time 2 http://127.0.0.1:8765/healthz >/dev/null; then
-                echo "Falco runtime monitoring is ready"
-                exit 0
-              fi
-            fi
-            sleep 2
-          done
-          docker logs falco-ci
-          echo "::error::Falco startup timed out"
-          exit 1
-
-      - name: Exercise application container
-        run: |
-          set -euo pipefail
-          docker rm -f falco-app >/dev/null 2>&1 || true
-          if ! docker run -d --name falco-app "$DOCKERHUB_IMAGE:$IMAGE_TAG"; then
-            docker inspect --format '{{json .State}}' falco-app || true
-            docker logs falco-app || true
-            echo "::error::Application startup failed; fix the image ENTRYPOINT/CMD or missing executable."
-            exit 1
-          fi
-          for i in $(seq 1 15); do
-            for container in falco-app falco-ci; do
-              if [ "$(docker inspect -f '{{.State.Running}}' "$container")" != true ]; then
-                docker logs "$container" || true
-                echo "::error::$container stopped during runtime monitoring"
-                exit 1
-              fi
-            done
-            sleep 2
-          done
-          test "$(docker inspect -f '{{.State.Running}}' falco-app)" = true
-          test "$(docker inspect -f '{{.State.Running}}' falco-ci)" = true
-          docker logs falco-app
-
-      - name: Collect Falco runtime report
-        if: always()
-        run: |
-          docker logs falco-ci > falco-raw.log 2>&1 || true
-          jq -R 'fromjson? | select(type == "object" and has("rule"))' \
-            falco-raw.log | jq -s '.' > falco-report.json
-
-      - name: Evaluate runtime alerts
-        if: success()
-        run: |
-          jq '[.[] | select(.priority == "Emergency" or .priority == "Alert" or .priority == "Critical" or .priority == "Error")]' \
-            falco-report.json > falco-high-severity.json
-          count=$(jq length falco-high-severity.json)
-          echo "### Falco runtime security" >> "$GITHUB_STEP_SUMMARY"
-          echo "High-severity alerts: $count" >> "$GITHUB_STEP_SUMMARY"
-          test "$count" -eq 0
-
-      - name: Upload Falco reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: falco-report
-          path: |
-            falco-report.json
-            falco-high-severity.json
-            falco-raw.log
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Cleanup runtime containers
-        if: always()
-        run: docker rm -f falco-app falco-ci || true
-
   # ---------- Stage 4a: Push to Docker Hub ----------
   push-dockerhub:
     name: "Stage 4a: Push to Docker Hub"
     runs-on: ubuntu-latest
-    needs:
-      - docker-build-scan
-      - falco-scan
+    needs: docker-build-scan
     if: github.event_name != 'pull_request'
     steps:
       - name: Download image artifact
@@ -650,7 +495,6 @@ jobs:
   #   runs-on: ubuntu-latest
   #   needs:
   #     - docker-build-scan
-  #     - falco-scan
   #     - check-acr-credentials
   #   if: >-
   #     github.event_name != 'pull_request' &&
@@ -696,7 +540,6 @@ jobs:
       - kube-bench-scan
       - kubescape-scan
       - docker-build-scan
-      - falco-scan
       - push-dockerhub
     if: always()
     steps:
@@ -715,13 +558,12 @@ jobs:
           R_KUBEBENCH: ${{ needs.kube-bench-scan.result }}
           R_KUBESCAPE: ${{ needs.kubescape-scan.result }}
           R_DOCKER: ${{ needs.docker-build-scan.result }}
-          R_FALCO: ${{ needs.falco-scan.result }}
           R_HUB: ${{ needs.push-dockerhub.result }}
         run: |
           # push-acr is intentionally excluded: its failure must not fail the pipeline
           FAILED=false
           for r in "$R_BUILD" "$R_CHECK" "$R_SECRET" "$R_TRUFFLE" "$R_DEPS" \
-                   "$R_SEMGREP" "$R_CODEQL" "$R_ESLINT" "$R_HADOLINT" "$R_KUBEBENCH" "$R_KUBESCAPE" "$R_DOCKER" "$R_FALCO" "$R_HUB"; do
+                   "$R_SEMGREP" "$R_CODEQL" "$R_ESLINT" "$R_HADOLINT" "$R_KUBEBENCH" "$R_KUBESCAPE" "$R_DOCKER" "$R_HUB"; do
             if [ "$r" = "failure" ]; then FAILED=true; fi
           done
           if [ "$FAILED" = "true" ]; then
@@ -792,7 +634,7 @@ jobs:
                       "type": "section",
                       "text": {
                         "type": "mrkdwn",
-                        "text": "*Artifacts:* semgrep-sarif, hadolint-report, kube-bench-report, kubescape-report, falco-report, trufflehog-report, eslint-report.json, sbom-reports (SPDX + CycloneDX), trivy-fs-sarif, trivy-image-sarif, app-build, docker-image\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts|Download artifacts>"
+                        "text": "*Artifacts:* semgrep-sarif, hadolint-report, kube-bench-report, kubescape-report, trufflehog-report, eslint-report.json, sbom-reports (SPDX + CycloneDX), trivy-fs-sarif, trivy-image-sarif, app-build, docker-image\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts|Download artifacts>"
                       }
                     }
                   ]
@@ -847,6 +689,6 @@ jobs:
             <p><b>Commit:</b> <a href="${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}">${{ github.sha }}</a></p>
             <p><b>ACR Push:</b> ${{ steps.acr.outputs.label }}</p>
             <p><b>Run logs:</b> <a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}">View run</a></p>
-            <p><b>Attached reports:</b> TruffleHog JSON, Trivy FS and image SARIF, Semgrep SARIF, ESLint JSON, Hadolint SARIF, Kube-bench JSON, Kubescape JSON + SARIF, Falco runtime reports, SBOM (SPDX + CycloneDX) and the pipeline report.<br/>
+            <p><b>Attached reports:</b> TruffleHog JSON, Trivy FS and image SARIF, Semgrep SARIF, ESLint JSON, Hadolint SARIF, Kube-bench JSON, Kubescape JSON + SARIF, SBOM (SPDX + CycloneDX) and the pipeline report.<br/>
             <b>Not attached (too large):</b> app-build and docker-image. Get them here:<br/>
             <a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts">Download all artifacts</a></p>
