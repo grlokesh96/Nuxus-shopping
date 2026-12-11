@@ -482,26 +482,38 @@ jobs:
 
       - name: Start Falco with modern eBPF
         run: |
-          docker run -d --name falco-ci --privileged \
+          docker rm -f falco-ci 2>/dev/null || true
+          docker run -d \
+            --name falco-ci \
+            --privileged \
+            --entrypoint /usr/bin/falco \
             -v /proc:/host/proc:ro \
             -v /sys:/host/sys:ro \
             -v /etc:/host/etc:ro \
             -v /var/run/docker.sock:/host/var/run/docker.sock:ro \
+            -p 127.0.0.1:8765:8765 \
             "$FALCO_IMAGE" \
             -o engine.kind=modern_ebpf \
             -o json_output=true \
             -o stdout_output.enabled=true \
-            -o log_stderr=true
+            -o log_stderr=true \
+            -o webserver.enabled=true \
+            -o webserver.listen_port=8765
+
+          echo "Waiting for Falco to become ready..."
           for i in $(seq 1 30); do
-            if docker logs falco-ci 2>&1 | grep -qi 'Starting health webserver'; then
-              exit 0
-            fi
-            if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" != true ]; then
+            if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" != "true" ]; then
+              echo "::error::Falco container stopped unexpectedly"
               docker logs falco-ci
               exit 1
             fi
+            if curl -fsS http://127.0.0.1:8765/healthz > /dev/null 2>&1; then
+              echo "Falco runtime monitoring is ready"
+              exit 0
+            fi
             sleep 2
           done
+          echo "::error::Falco startup timed out"
           docker logs falco-ci
           exit 1
 
