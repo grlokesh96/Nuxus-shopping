@@ -462,11 +462,97 @@ jobs:
           path: image.tar
           retention-days: 1
 
+  # ---------- Stage 3b: Falco Runtime Security ----------
+  falco-scan:
+    name: "Stage 3b: Falco Runtime Security"
+    runs-on: ubuntu-latest
+    needs: docker-build-scan
+    timeout-minutes: 10
+    env:
+      IMAGE_TAG: ${{ needs.docker-build-scan.outputs.image-tag }}
+      FALCO_IMAGE: falcosecurity/falco:0.40.0
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Load Docker image
+        run: docker load -i image.tar
+
+      - name: Start Falco with modern eBPF
+        run: |
+          docker run -d --name falco-ci --privileged \
+            -v /proc:/host/proc:ro \
+            -v /sys:/host/sys:ro \
+            -v /etc:/host/etc:ro \
+            -v /var/run/docker.sock:/host/var/run/docker.sock:ro \
+            "$FALCO_IMAGE" \
+            -o engine.kind=modern_ebpf \
+            -o json_output=true \
+            -o stdout_output.enabled=true \
+            -o log_stderr=true
+          for i in $(seq 1 30); do
+            if docker logs falco-ci 2>&1 | grep -qi 'Starting health webserver'; then
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' falco-ci)" != true ]; then
+              docker logs falco-ci
+              exit 1
+            fi
+            sleep 2
+          done
+          docker logs falco-ci
+          exit 1
+
+      - name: Exercise application container
+        run: |
+          docker run -d --name falco-app "$DOCKERHUB_IMAGE:$IMAGE_TAG"
+          sleep 30
+          docker logs falco-app
+          test "$(docker inspect -f '{{.State.Running}}' falco-app)" = true
+          test "$(docker inspect -f '{{.State.Running}}' falco-ci)" = true
+
+      - name: Collect Falco runtime report
+        if: always()
+        run: |
+          docker logs falco-ci > falco-raw.log 2>&1 || true
+          jq -R 'fromjson? | select(type == "object" and has("rule"))' \
+            falco-raw.log | jq -s '.' > falco-report.json
+
+      - name: Evaluate runtime alerts
+        if: success()
+        run: |
+          jq '[.[] | select(.priority == "Emergency" or .priority == "Alert" or .priority == "Critical" or .priority == "Error")]' \
+            falco-report.json > falco-high-severity.json
+          count=$(jq length falco-high-severity.json)
+          echo "### Falco runtime security" >> "$GITHUB_STEP_SUMMARY"
+          echo "High-severity alerts: $count" >> "$GITHUB_STEP_SUMMARY"
+          test "$count" -eq 0
+
+      - name: Upload Falco reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: falco-report
+          path: |
+            falco-report.json
+            falco-high-severity.json
+            falco-raw.log
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Cleanup runtime containers
+        if: always()
+        run: docker rm -f falco-app falco-ci || true
+
   # ---------- Stage 4a: Push to Docker Hub ----------
   push-dockerhub:
     name: "Stage 4a: Push to Docker Hub"
     runs-on: ubuntu-latest
-    needs: docker-build-scan
+    needs:
+      - docker-build-scan
+      - falco-scan
     if: github.event_name != 'pull_request'
     steps:
       - name: Download image artifact
@@ -495,6 +581,7 @@ jobs:
   #   runs-on: ubuntu-latest
   #   needs:
   #     - docker-build-scan
+  #     - falco-scan
   #     - check-acr-credentials
   #   if: >-
   #     github.event_name != 'pull_request' &&
@@ -540,6 +627,7 @@ jobs:
       - kube-bench-scan
       - kubescape-scan
       - docker-build-scan
+      - falco-scan
       - push-dockerhub
     if: always()
     steps:
@@ -558,12 +646,13 @@ jobs:
           R_KUBEBENCH: ${{ needs.kube-bench-scan.result }}
           R_KUBESCAPE: ${{ needs.kubescape-scan.result }}
           R_DOCKER: ${{ needs.docker-build-scan.result }}
+          R_FALCO: ${{ needs.falco-scan.result }}
           R_HUB: ${{ needs.push-dockerhub.result }}
         run: |
           # push-acr is intentionally excluded: its failure must not fail the pipeline
           FAILED=false
           for r in "$R_BUILD" "$R_CHECK" "$R_SECRET" "$R_TRUFFLE" "$R_DEPS" \
-                   "$R_SEMGREP" "$R_CODEQL" "$R_ESLINT" "$R_HADOLINT" "$R_KUBEBENCH" "$R_KUBESCAPE" "$R_DOCKER" "$R_HUB"; do
+                   "$R_SEMGREP" "$R_CODEQL" "$R_ESLINT" "$R_HADOLINT" "$R_KUBEBENCH" "$R_KUBESCAPE" "$R_DOCKER" "$R_FALCO" "$R_HUB"; do
             if [ "$r" = "failure" ]; then FAILED=true; fi
           done
           if [ "$FAILED" = "true" ]; then
@@ -634,7 +723,7 @@ jobs:
                       "type": "section",
                       "text": {
                         "type": "mrkdwn",
-                        "text": "*Artifacts:* semgrep-sarif, hadolint-report, kube-bench-report, kubescape-report, trufflehog-report, eslint-report.json, sbom-reports (SPDX + CycloneDX), trivy-fs-sarif, trivy-image-sarif, app-build, docker-image\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts|Download artifacts>"
+                        "text": "*Artifacts:* semgrep-sarif, hadolint-report, kube-bench-report, kubescape-report, falco-report, trufflehog-report, eslint-report.json, sbom-reports (SPDX + CycloneDX), trivy-fs-sarif, trivy-image-sarif, app-build, docker-image\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts|Download artifacts>"
                       }
                     }
                   ]
@@ -689,6 +778,6 @@ jobs:
             <p><b>Commit:</b> <a href="${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}">${{ github.sha }}</a></p>
             <p><b>ACR Push:</b> ${{ steps.acr.outputs.label }}</p>
             <p><b>Run logs:</b> <a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}">View run</a></p>
-            <p><b>Attached reports:</b> TruffleHog JSON, Trivy FS and image SARIF, Semgrep SARIF, ESLint JSON, Hadolint SARIF, Kube-bench JSON, Kubescape JSON + SARIF, SBOM (SPDX + CycloneDX) and the pipeline report.<br/>
+            <p><b>Attached reports:</b> TruffleHog JSON, Trivy FS and image SARIF, Semgrep SARIF, ESLint JSON, Hadolint SARIF, Kube-bench JSON, Kubescape JSON + SARIF, Falco runtime reports, SBOM (SPDX + CycloneDX) and the pipeline report.<br/>
             <b>Not attached (too large):</b> app-build and docker-image. Get them here:<br/>
             <a href="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts">Download all artifacts</a></p>
